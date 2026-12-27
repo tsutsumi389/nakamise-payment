@@ -19,6 +19,7 @@ type Handler struct {
 	Authorize usecase.Authorize
 	Operate   usecase.Operate
 	Get       usecase.Get
+	Movements usecase.Movements
 }
 
 func (h *Handler) AuthorizePayment(ctx context.Context, req *connect.Request[paymentv1.AuthorizePaymentRequest]) (*connect.Response[paymentv1.AuthorizePaymentResponse], error) {
@@ -67,6 +68,20 @@ func (h *Handler) GetPayment(ctx context.Context, req *connect.Request[paymentv1
 	return connect.NewResponse(&paymentv1.GetPaymentResponse{Payment: toPayment(p, refunds)}), nil
 }
 
+func (h *Handler) ListMovements(ctx context.Context, req *connect.Request[paymentv1.ListMovementsRequest]) (*connect.Response[paymentv1.ListMovementsResponse], error) {
+	matches, err := h.Movements.Do(ctx, req.Msg.GetFrom().AsTime(), req.Msg.GetTo().AsTime())
+	if err != nil {
+		return nil, toError(err)
+	}
+	res := &paymentv1.ListMovementsResponse{}
+	for _, m := range matches {
+		res.Movements = append(res.Movements, &paymentv1.Movement{
+			Kind: movementKinds[m.Kind], Id: m.ID, RecordedYen: m.Amount, ProviderYen: m.Provider, OccurredAt: timestamppb.New(m.At),
+		})
+	}
+	return connect.NewResponse(res), nil
+}
+
 func operate(ctx context.Context, id string, do func(context.Context, string) (*domain.Payment, error)) (*paymentv1.Payment, error) {
 	if err := requireID(id); err != nil {
 		return nil, err
@@ -88,7 +103,7 @@ func requireID(id string) error {
 // toError は業務のエラーをAPIのエラーに変える。それ以外はそのまま返し、server が中身を隠す。
 func toError(err error) error {
 	for code, targets := range map[connect.Code][]error{
-		connect.CodeInvalidArgument:    {domain.ErrInvalidOrder, domain.ErrInvalidAmount, usecase.ErrInvalidKey, usecase.ErrInvalidToken},
+		connect.CodeInvalidArgument:    {domain.ErrInvalidOrder, domain.ErrInvalidAmount, usecase.ErrInvalidKey, usecase.ErrInvalidToken, usecase.ErrInvalidPeriod},
 		connect.CodeFailedPrecondition: {domain.ErrNotCapturable},
 		connect.CodeAlreadyExists:      {domain.ErrKeyReused},
 		connect.CodeNotFound:           {domain.ErrPaymentNotFound},
@@ -122,6 +137,12 @@ var refundStatuses = map[domain.RefundStatus]paymentv1.RefundStatus{
 	domain.RefundPending:   paymentv1.RefundStatus_REFUND_STATUS_PENDING,
 	domain.RefundSucceeded: paymentv1.RefundStatus_REFUND_STATUS_SUCCEEDED,
 	domain.RefundFailed:    paymentv1.RefundStatus_REFUND_STATUS_FAILED,
+}
+
+var movementKinds = map[domain.MovementKind]paymentv1.MovementKind{
+	domain.MovementCharge: paymentv1.MovementKind_MOVEMENT_KIND_CHARGE,
+	domain.MovementRefund: paymentv1.MovementKind_MOVEMENT_KIND_REFUND,
+	domain.MovementPayout: paymentv1.MovementKind_MOVEMENT_KIND_PAYOUT,
 }
 
 func toPayment(p *domain.Payment, refunds []domain.Refund) *paymentv1.Payment {

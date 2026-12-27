@@ -10,8 +10,25 @@ import (
 	"time"
 )
 
+const finishPayout = `-- name: FinishPayout :execrows
+UPDATE payouts SET status = $2, finished_at = now() WHERE id = $1 AND status = 'pending'
+`
+
+type FinishPayoutParams struct {
+	ID     string
+	Status string
+}
+
+func (q *Queries) FinishPayout(ctx context.Context, arg FinishPayoutParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishPayout, arg.ID, arg.Status)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const finishRefund = `-- name: FinishRefund :execrows
-UPDATE refunds SET status = $2, updated_at = now() WHERE id = $1 AND status = 'pending'
+UPDATE refunds SET status = $2, updated_at = now(), finished_at = now() WHERE id = $1 AND status = 'pending'
 `
 
 type FinishRefundParams struct {
@@ -28,7 +45,7 @@ func (q *Queries) FinishRefund(ctx context.Context, arg FinishRefundParams) (int
 }
 
 const getPayment = `-- name: GetPayment :one
-SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at FROM payments WHERE id = $1
+SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at, captured_at FROM payments WHERE id = $1
 `
 
 func (q *Queries) GetPayment(ctx context.Context, id string) (Payment, error) {
@@ -45,12 +62,13 @@ func (q *Queries) GetPayment(ctx context.Context, id string) (Payment, error) {
 		&i.ActionUrl,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.CapturedAt,
 	)
 	return i, err
 }
 
 const getPaymentByKey = `-- name: GetPaymentByKey :one
-SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at FROM payments WHERE idempotency_key = $1
+SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at, captured_at FROM payments WHERE idempotency_key = $1
 `
 
 func (q *Queries) GetPaymentByKey(ctx context.Context, idempotencyKey string) (Payment, error) {
@@ -67,6 +85,7 @@ func (q *Queries) GetPaymentByKey(ctx context.Context, idempotencyKey string) (P
 		&i.ActionUrl,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.CapturedAt,
 	)
 	return i, err
 }
@@ -116,6 +135,35 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) (i
 	return result.RowsAffected(), nil
 }
 
+const insertPayout = `-- name: InsertPayout :exec
+INSERT INTO payouts (id, settlement_id, attempt, shop_id, amount_yen, status, next_attempt_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+ON CONFLICT (settlement_id, attempt) DO NOTHING
+`
+
+type InsertPayoutParams struct {
+	ID            string
+	SettlementID  string
+	Attempt       int32
+	ShopID        string
+	AmountYen     int64
+	Status        string
+	NextAttemptAt time.Time
+}
+
+func (q *Queries) InsertPayout(ctx context.Context, arg InsertPayoutParams) error {
+	_, err := q.db.Exec(ctx, insertPayout,
+		arg.ID,
+		arg.SettlementID,
+		arg.Attempt,
+		arg.ShopID,
+		arg.AmountYen,
+		arg.Status,
+		arg.NextAttemptAt,
+	)
+	return err
+}
+
 const insertRefund = `-- name: InsertRefund :exec
 INSERT INTO refunds (id, payment_id, shop_id, seller_order_id, return_id, amount_yen, status, next_attempt_at, created_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
@@ -146,8 +194,45 @@ func (q *Queries) InsertRefund(ctx context.Context, arg InsertRefundParams) erro
 	return err
 }
 
+const listMovements = `-- name: ListMovements :many
+SELECT kind, id, amount_yen, occurred_at FROM movements
+WHERE (occurred_at >= $1 AND occurred_at < $2) OR id::text = ANY($3::text[])
+ORDER BY occurred_at, id
+`
+
+type ListMovementsParams struct {
+	Since time.Time
+	Until time.Time
+	Ids   []string
+}
+
+func (q *Queries) ListMovements(ctx context.Context, arg ListMovementsParams) ([]Movement, error) {
+	rows, err := q.db.Query(ctx, listMovements, arg.Since, arg.Until, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Movement
+	for rows.Next() {
+		var i Movement
+		if err := rows.Scan(
+			&i.Kind,
+			&i.ID,
+			&i.AmountYen,
+			&i.OccurredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRefunds = `-- name: ListRefunds :many
-SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id FROM refunds WHERE payment_id = $1 ORDER BY id
+SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id, finished_at FROM refunds WHERE payment_id = $1 ORDER BY id
 `
 
 func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, error) {
@@ -171,6 +256,7 @@ func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ReturnID,
+			&i.FinishedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -182,8 +268,31 @@ func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, 
 	return items, nil
 }
 
+const lockDuePayout = `-- name: LockDuePayout :one
+SELECT id, settlement_id, attempt, shop_id, amount_yen, status, attempts, next_attempt_at, created_at, finished_at FROM payouts WHERE status = 'pending' AND next_attempt_at <= $1
+ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED
+`
+
+func (q *Queries) LockDuePayout(ctx context.Context, nextAttemptAt time.Time) (Payout, error) {
+	row := q.db.QueryRow(ctx, lockDuePayout, nextAttemptAt)
+	var i Payout
+	err := row.Scan(
+		&i.ID,
+		&i.SettlementID,
+		&i.Attempt,
+		&i.ShopID,
+		&i.AmountYen,
+		&i.Status,
+		&i.Attempts,
+		&i.NextAttemptAt,
+		&i.CreatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
 const lockDueRefund = `-- name: LockDueRefund :one
-SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id FROM refunds WHERE status = 'pending' AND next_attempt_at <= $1
+SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id, finished_at FROM refunds WHERE status = 'pending' AND next_attempt_at <= $1
 ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED
 `
 
@@ -202,12 +311,13 @@ func (q *Queries) LockDueRefund(ctx context.Context, nextAttemptAt time.Time) (R
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ReturnID,
+		&i.FinishedAt,
 	)
 	return i, err
 }
 
 const lockPayment = `-- name: LockPayment :one
-SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at FROM payments WHERE id = $1 FOR UPDATE
+SELECT id, order_id, idempotency_key, status, amount_yen, refunded_yen, failure_reason, action_url, created_at, updated_at, captured_at FROM payments WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockPayment(ctx context.Context, id string) (Payment, error) {
@@ -224,12 +334,15 @@ func (q *Queries) LockPayment(ctx context.Context, id string) (Payment, error) {
 		&i.ActionUrl,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.CapturedAt,
 	)
 	return i, err
 }
 
 const savePayment = `-- name: SavePayment :exec
-UPDATE payments SET status = $2, refunded_yen = $3, failure_reason = $4, action_url = $5, updated_at = now() WHERE id = $1
+UPDATE payments SET status = $2, refunded_yen = $3, failure_reason = $4, action_url = $5, updated_at = now(),
+    captured_at = CASE WHEN $2 = 'captured' THEN coalesce(captured_at, now()) END
+WHERE id = $1
 `
 
 type SavePaymentParams struct {
@@ -248,6 +361,21 @@ func (q *Queries) SavePayment(ctx context.Context, arg SavePaymentParams) error 
 		arg.FailureReason,
 		arg.ActionUrl,
 	)
+	return err
+}
+
+const schedulePayout = `-- name: SchedulePayout :exec
+UPDATE payouts SET attempts = $2, next_attempt_at = $3 WHERE id = $1
+`
+
+type SchedulePayoutParams struct {
+	ID            string
+	Attempts      int32
+	NextAttemptAt time.Time
+}
+
+func (q *Queries) SchedulePayout(ctx context.Context, arg SchedulePayoutParams) error {
+	_, err := q.db.Exec(ctx, schedulePayout, arg.ID, arg.Attempts, arg.NextAttemptAt)
 	return err
 }
 

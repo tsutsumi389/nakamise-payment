@@ -16,12 +16,14 @@ import (
 	orderv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/order/v1"
 	paymentv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/payment/v1"
 	"github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/payment/v1/paymentv1connect"
+	settlementv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/settlement/v1"
 	"github.com/tsutsumi389/nakamise-service-kit/app"
 	"github.com/tsutsumi389/nakamise-service-kit/authn"
 	"github.com/tsutsumi389/nakamise-service-kit/event"
 	"github.com/tsutsumi389/nakamise-service-kit/postgres"
 	"github.com/tsutsumi389/nakamise-service-kit/testkit"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/tsutsumi389/nakamise-payment/db"
 	gateway "github.com/tsutsumi389/nakamise-payment/internal/adapter/testpay"
@@ -327,4 +329,80 @@ func TestOnlyServicesCanMoveMoney(t *testing.T) {
 	}
 	_, err := e.as(authn.KindMember).GetPayment(t.Context(), connect.NewRequest(&paymentv1.GetPaymentRequest{PaymentId: p.GetId()}))
 	wantCode(t, "会員の閲覧", err, connect.CodePermissionDenied)
+}
+
+// 同じ依頼では1回だけ送金し、断られたら知らせる。結果が分からない間は失敗にしない。
+func TestPayout(t *testing.T) {
+	e := start(t)
+	e.down.Store(true)
+	for range 2 {
+		e.publish(&settlementv1.PayoutRequested{SettlementId: "s1", Attempt: 1, AmountYen: 5000})
+	}
+	testkit.Eventually(t, "1回目の依頼", func() bool {
+		return e.count(`SELECT count(*) FROM payouts WHERE attempts = 1 AND status = 'pending'`) == 1
+	})
+	e.down.Store(false)
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE payouts SET next_attempt_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	e.publish(&settlementv1.PayoutRequested{SettlementId: "s2", Attempt: 1, AmountYen: 50}) // testpay が断る額
+	testkit.Eventually(t, "送金の結果", func() bool {
+		return e.count(`SELECT count(*) FROM kit.outbox WHERE subject LIKE '%PayoutSucceeded'`) == 1 && e.count(`SELECT count(*) FROM kit.outbox WHERE subject LIKE '%PayoutFailed'`) == 1
+	})
+	if n := e.count(`SELECT count(*) FROM payouts`); n != 2 {
+		t.Fatalf("送金が %d 件です", n)
+	}
+}
+
+// 動いたお金を代行会社の記録と突き合わせ、額の違いと、片方にしかない記録を見つける。
+func TestMovements(t *testing.T) {
+	e := start(t)
+	p := e.authorize("k", "test_ok", authorized)
+	e.capture(p.GetId())
+	e.cancelOrder(p.GetId(), "so-1", 400)
+	e.publish(&settlementv1.PayoutRequested{SettlementId: "s1", Attempt: 1, AmountYen: 500})
+	testkit.Eventually(t, "返金と送金", func() bool { return e.count(`SELECT count(*) FROM movements`) == 3 })
+	e.authorize("held", "test_ok", authorized) // 確定していない決済は動きに入らない
+
+	list := func(k authn.Kind, from, to time.Duration) (map[paymentv1.MovementKind]*paymentv1.Movement, error) {
+		now := time.Now()
+		r, err := e.as(k).ListMovements(t.Context(), connect.NewRequest(&paymentv1.ListMovementsRequest{From: timestamppb.New(now.Add(from)), To: timestamppb.New(now.Add(to))}))
+		if err != nil {
+			return nil, err
+		}
+		res := map[paymentv1.MovementKind]*paymentv1.Movement{}
+		for _, m := range r.Msg.GetMovements() {
+			res[m.GetKind()] = m
+		}
+		return res, nil
+	}
+	const charge, refund, payout = paymentv1.MovementKind_MOVEMENT_KIND_CHARGE, paymentv1.MovementKind_MOVEMENT_KIND_REFUND, paymentv1.MovementKind_MOVEMENT_KIND_PAYOUT
+	got, err := list(authn.KindService, -time.Hour, time.Minute)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("got %v %v", got, err)
+	}
+	for k, want := range map[paymentv1.MovementKind]int64{charge: 1000, refund: 400, payout: 500} {
+		if m := got[k]; m.GetRecordedYen() != want || m.GetProviderYen() != want || m.GetId() == "" {
+			t.Errorf("got %v", m)
+		}
+	}
+	if got, err := list(authn.KindService, -3*time.Hour, -2*time.Hour); err != nil || len(got) != 0 {
+		t.Fatalf("期間の外の動きが入っています: %v %v", got, err)
+	}
+
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE refunds SET amount_yen = 401`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE payouts SET status = 'pending', next_attempt_at = now() + interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = list(authn.KindService, -time.Hour, time.Minute)
+	if err != nil || got[refund].GetRecordedYen() != 401 || got[refund].GetProviderYen() != 400 || got[payout].GetRecordedYen() != 0 || got[payout].GetProviderYen() != 500 {
+		t.Fatalf("got %v %v", got, err)
+	}
+
+	_, err = list(authn.KindService, time.Hour, 0)
+	wantCode(t, "逆の期間", err, connect.CodeInvalidArgument)
+	_, err = list(authn.KindStaff, -time.Hour, 0)
+	wantCode(t, "運営の閲覧", err, connect.CodePermissionDenied)
 }

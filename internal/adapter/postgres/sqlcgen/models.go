@@ -6,7 +6,16 @@ package sqlcgen
 
 import (
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type Movement struct {
+	Kind       string
+	ID         string
+	AmountYen  int64
+	OccurredAt time.Time
+}
 
 type Payment struct {
 	ID             string
@@ -19,6 +28,20 @@ type Payment struct {
 	ActionUrl      string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	CapturedAt     pgtype.Timestamptz
+}
+
+type Payout struct {
+	ID            string
+	SettlementID  string
+	Attempt       int32
+	ShopID        string
+	AmountYen     int64
+	Status        string
+	Attempts      int32
+	NextAttemptAt time.Time
+	CreatedAt     time.Time
+	FinishedAt    pgtype.Timestamptz
 }
 
 type Refund struct {
@@ -33,4 +56,5 @@ type Refund struct {
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	ReturnID      string
+	FinishedAt    pgtype.Timestamptz
 }

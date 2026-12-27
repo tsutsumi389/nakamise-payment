@@ -21,6 +21,10 @@ type Gateway interface {
 	Cancel(ctx context.Context, paymentID string) (domain.Result, error)
 	// Refund は、はっきり断られたら domain.ErrRefused を返す。
 	Refund(ctx context.Context, refundID, paymentID string, amount int64) error
+	// Payout は店舗へ送金する。振込先は、店舗のIDで代行会社に登録してある。断られたら domain.ErrRefused を返す。
+	Payout(ctx context.Context, payoutID, shopID string, amount int64) error
+	// Movements は、from 以上、to 未満に動いたお金を返す。
+	Movements(ctx context.Context, from, to time.Time) ([]domain.Movement, error)
 }
 
 // GatewayPayment は与信の依頼。
@@ -39,6 +43,10 @@ type Store interface {
 	ListRefunds(ctx context.Context, paymentID string) ([]domain.Refund, error)
 	// ClaimRefund は、試す時刻が来た返金を1件取り、次に試す時刻まで他の処理に渡さない。
 	ClaimRefund(ctx context.Context, now time.Time) (r *domain.Refund, found bool, err error)
+	// ClaimPayout は、送金について ClaimRefund と同じことをする。
+	ClaimPayout(ctx context.Context, now time.Time) (p *domain.Payout, found bool, err error)
+	// ListMovements は、from 以上、to 未満に動いたお金と、ids の動きを返す。
+	ListMovements(ctx context.Context, from, to time.Time, ids []string) ([]domain.Movement, error)
 }
 
 // Tx はトランザクションの中でできること。
@@ -55,4 +63,9 @@ type Tx interface {
 	InsertRefund(ctx context.Context, r *domain.Refund) error
 	// FinishRefund は返金の結果を保存し、イベントを送信予定に加える。すでに終わっていれば false を返す。
 	FinishRefund(ctx context.Context, r *domain.Refund, p *domain.Payment) (bool, error)
+
+	// InsertPayout は、同じ締めと番号の送金がすでにあれば何もしない。
+	InsertPayout(ctx context.Context, p *domain.Payout) error
+	// FinishPayout は送金の結果を保存し、イベントを送信予定に加える。すでに終わっていれば何もしない。
+	FinishPayout(ctx context.Context, p *domain.Payout) error
 }

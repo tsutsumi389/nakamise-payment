@@ -10,8 +10,6 @@ import (
 	"github.com/tsutsumi389/nakamise-payment/internal/domain"
 )
 
-const refundInterval = time.Second
-
 // RequestRefund は、取消か返品の返金を受け付ける。同じ取消や返品では1回だけ受け付ける。
 // 代行会社への依頼は Refund が行う。
 func RequestRefund(ctx context.Context, tx Tx, paymentID string, cause domain.RefundCause, amount int64) error {
@@ -43,20 +41,7 @@ type Refund struct {
 
 // Run は ctx が終わるまで動く。結果が分からない返金は、間隔を空けてやり直す。
 func (u Refund) Run(ctx context.Context) error {
-	for {
-		found, err := u.one(ctx)
-		if err != nil && ctx.Err() == nil {
-			u.Log.ErrorContext(ctx, "返金できませんでした。後でやり直します", "error", err)
-		}
-		if found && err == nil {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(refundInterval):
-		}
-	}
+	return work(ctx, u.Log, "返金できませんでした。後でやり直します", u.one)
 }
 
 func (u Refund) one(ctx context.Context) (bool, error) {

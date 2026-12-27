@@ -55,11 +55,37 @@ func (g *Gateway) Refund(ctx context.Context, refundID, paymentID string, amount
 	if err == nil && code == http.StatusUnprocessableEntity {
 		return domain.ErrRefused
 	}
-	_, err = result(response{Status: string(domain.StatusCaptured)}, code, err)
-	return err
+	return requireOK(code, err)
+}
+
+func (g *Gateway) Payout(ctx context.Context, payoutID, shopID string, amount int64) error {
+	_, code, err := g.call(ctx, http.MethodPost, "/v1/payouts", map[string]any{"id": payoutID, "destination": shopID, "amount": amount})
+	if err == nil && code == http.StatusUnprocessableEntity {
+		return domain.ErrRefused
+	}
+	return requireOK(code, err)
+}
+
+func (g *Gateway) Movements(ctx context.Context, from, to time.Time) ([]domain.Movement, error) {
+	q := url.Values{"from": {from.Format(time.RFC3339Nano)}, "to": {to.Format(time.RFC3339Nano)}}
+	r, code, err := g.call(ctx, http.MethodGet, "/v1/movements?"+q.Encode(), nil)
+	if err := requireOK(code, err); err != nil {
+		return nil, err
+	}
+	res := make([]domain.Movement, len(r.Movements))
+	for i, m := range r.Movements {
+		res[i] = domain.Movement{Kind: domain.MovementKind(m.Kind), ID: m.ID, Amount: m.Amount, At: m.At}
+	}
+	return res, nil
 }
 
 type response struct {
+	Movements []struct {
+		Kind   string    `json:"kind"`
+		ID     string    `json:"id"`
+		Amount int64     `json:"amount"`
+		At     time.Time `json:"at"`
+	} `json:"movements"`
 	Status    string `json:"status"`
 	Reason    string `json:"reason"`
 	ActionURL string `json:"action_url"`
@@ -88,14 +114,21 @@ func (g *Gateway) call(ctx context.Context, method, path string, body any) (r re
 	return r, res.StatusCode, nil
 }
 
-func result(r response, code int, err error) (domain.Result, error) {
+func requireOK(code int, err error) error {
 	switch {
 	case err != nil:
-		return domain.Result{}, err
+		return err
 	case code == http.StatusNotFound:
-		return domain.Result{}, usecase.ErrNotAtGateway
+		return usecase.ErrNotAtGateway
 	case code != http.StatusOK:
-		return domain.Result{}, fmt.Errorf("%w: testpay が %d を返しました", domain.ErrUnavailable, code)
+		return fmt.Errorf("%w: testpay が %d を返しました", domain.ErrUnavailable, code)
+	}
+	return nil
+}
+
+func result(r response, code int, err error) (domain.Result, error) {
+	if err := requireOK(code, err); err != nil {
+		return domain.Result{}, err
 	}
 	switch s := domain.Status(r.Status); s {
 	case domain.StatusRequiresAction, domain.StatusAuthorized, domain.StatusCaptured, domain.StatusCanceled, domain.StatusFailed:

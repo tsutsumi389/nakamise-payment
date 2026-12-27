@@ -70,6 +70,38 @@ func (s *Store) ClaimRefund(ctx context.Context, now time.Time) (r *domain.Refun
 	return r, found, err
 }
 
+func (s *Store) ClaimPayout(ctx context.Context, now time.Time) (p *domain.Payout, found bool, err error) {
+	err = kitpg.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := sqlcgen.New(tx)
+		r, err := q.LockDuePayout(ctx, now)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p, found = &domain.Payout{
+			ID: r.ID, SettlementID: r.SettlementID, Attempt: r.Attempt, ShopID: r.ShopID, Amount: r.AmountYen,
+			Status: domain.PayoutStatus(r.Status), CreatedAt: r.CreatedAt,
+		}, true
+		n := r.Attempts + 1
+		return q.SchedulePayout(ctx, sqlcgen.SchedulePayoutParams{ID: r.ID, Attempts: n, NextAttemptAt: now.Add(domain.RetryAfter(int(n)))})
+	})
+	return p, found, err
+}
+
+func (s *Store) ListMovements(ctx context.Context, from, to time.Time, ids []string) ([]domain.Movement, error) {
+	rows, err := sqlcgen.New(s.pool).ListMovements(ctx, sqlcgen.ListMovementsParams{Since: from, Until: to, Ids: ids})
+	if err != nil {
+		return nil, err
+	}
+	res := make([]domain.Movement, len(rows))
+	for i, r := range rows {
+		res[i] = domain.Movement{Kind: domain.MovementKind(r.Kind), ID: r.ID, Amount: r.AmountYen, At: r.OccurredAt}
+	}
+	return res, nil
+}
+
 type txStore struct {
 	tx     pgx.Tx
 	q      *sqlcgen.Queries
@@ -123,6 +155,24 @@ func (t *txStore) FinishRefund(ctx context.Context, r *domain.Refund, p *domain.
 		e = &paymentv1.RefundFailed{PaymentId: p.ID, OrderId: p.OrderID, SellerOrderId: r.SellerOrderID, RefundId: r.ID, AmountYen: r.Amount}
 	}
 	return true, t.outbox.Add(ctx, t.tx, r.ShopID, time.Now(), e)
+}
+
+func (t *txStore) InsertPayout(ctx context.Context, p *domain.Payout) error {
+	return t.q.InsertPayout(ctx, sqlcgen.InsertPayoutParams{
+		ID: p.ID, SettlementID: p.SettlementID, Attempt: p.Attempt, ShopID: p.ShopID, AmountYen: p.Amount, Status: string(p.Status), NextAttemptAt: p.CreatedAt,
+	})
+}
+
+func (t *txStore) FinishPayout(ctx context.Context, p *domain.Payout) error {
+	n, err := t.q.FinishPayout(ctx, sqlcgen.FinishPayoutParams{ID: p.ID, Status: string(p.Status)})
+	if err != nil || n == 0 {
+		return err
+	}
+	var e proto.Message = &paymentv1.PayoutSucceeded{PayoutId: p.ID, SettlementId: p.SettlementID, Attempt: p.Attempt, AmountYen: p.Amount}
+	if p.Status == domain.PayoutFailed {
+		e = &paymentv1.PayoutFailed{PayoutId: p.ID, SettlementId: p.SettlementID, Attempt: p.Attempt, AmountYen: p.Amount}
+	}
+	return t.outbox.Add(ctx, t.tx, p.ShopID, time.Now(), e)
 }
 
 func payment(r sqlcgen.Payment, err error) (*domain.Payment, error) {

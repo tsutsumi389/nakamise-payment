@@ -35,6 +35,7 @@ func setup(a *app.App, gateway usecase.Gateway) error {
 		Authorize: usecase.Authorize{Store: store, Gateway: gateway},
 		Operate:   usecase.Operate{Store: store, Gateway: gateway},
 		Get:       usecase.Get{Store: store},
+		Movements: usecase.Movements{Store: store, Gateway: gateway},
 	}
 	a.Server.Handle(func(opts ...connect.HandlerOption) (string, http.Handler) {
 		return paymentv1connect.NewPaymentServiceHandler(h, opts...)
@@ -43,5 +44,6 @@ func setup(a *app.App, gateway usecase.Gateway) error {
 	event.Subscribe(sub, store)
 	a.Go(sub.Run)
 	a.Go(usecase.Refund{Store: store, Gateway: gateway, Log: a.Log}.Run)
+	a.Go(usecase.Payout{Store: store, Gateway: gateway, Log: a.Log}.Run)
 	return nil
 }

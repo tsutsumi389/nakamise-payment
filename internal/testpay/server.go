@@ -8,6 +8,8 @@
 //	test_no_response       与信は通るが、応答が返らない
 //	test_capture_declined  与信は通るが、売上の確定を断られる
 //	test_refund_declined   売上は確定するが、返金を断られる
+//
+// 出店者への送金は、minPayout 円に満たないと断る。
 package testpay
 
 import (
@@ -19,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 )
 
 // Payment は代行会社の側の記録。
@@ -31,6 +34,25 @@ type Payment struct {
 	Reason    string           `json:"reason,omitempty"`
 	ActionURL string           `json:"action_url,omitempty"`
 	Refunds   map[string]int64 `json:"refunds,omitempty"`
+	// 突き合わせに使う時刻。
+	CapturedAt time.Time            `json:"captured_at,omitzero"`
+	RefundedAt map[string]time.Time `json:"refunded_at,omitempty"`
+}
+
+// Payout は、出店者への送金の記録。
+type Payout struct {
+	ID          string    `json:"id"`
+	Destination string    `json:"destination"`
+	Amount      int64     `json:"amount"`
+	PaidAt      time.Time `json:"paid_at"`
+}
+
+// minPayout は、送金できる最も少ない額。
+const minPayout = 100
+
+type records struct {
+	Payments map[string]*Payment `json:"payments"`
+	Payouts  map[string]*Payout  `json:"payouts"`
 }
 
 // Server は testpay のAPIと、本人認証の画面を出す。
@@ -39,21 +61,14 @@ type Server struct {
 	StateFile string // 空なら、止めると記録が消える
 	Log       *slog.Logger
 
-	mu       sync.Mutex
-	payments map[string]*Payment
+	mu sync.Mutex
+	records
 }
 
 // Handler は、StateFile の記録を読み込んで API を返す。
 func (s *Server) Handler() (http.Handler, error) {
-	s.payments = map[string]*Payment{}
-	if s.StateFile != "" {
-		b, err := os.ReadFile(s.StateFile)
-		if err == nil {
-			err = json.Unmarshal(b, &s.payments)
-		}
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
+	if err := s.load(); err != nil {
+		return nil, err
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/payments", s.create)
@@ -61,6 +76,8 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/payments/{id}/capture", s.on(capture))
 	mux.HandleFunc("POST /v1/payments/{id}/cancel", s.on(cancel))
 	mux.HandleFunc("POST /v1/payments/{id}/refunds", s.on(refund))
+	mux.HandleFunc("POST /v1/payouts", s.payout)
+	mux.HandleFunc("GET /v1/movements", s.movements)
 	mux.HandleFunc("GET /3ds/{id}", s.showChallenge)
 	mux.HandleFunc("POST /3ds/{id}", s.answerChallenge)
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
@@ -85,10 +102,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if done, ok := s.payments[p.ID]; ok {
+	if done, ok := s.Payments[p.ID]; ok {
 		p = *done
 	} else {
-		s.payments[p.ID] = &p
+		s.Payments[p.ID] = &p
 		s.save()
 	}
 	b, _ := json.Marshal(p)
@@ -105,7 +122,7 @@ func (s *Server) on(do func(*Payment, *http.Request) int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		p, ok := s.payments[r.PathValue("id")]
+		p, ok := s.Payments[r.PathValue("id")]
 		if !ok {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -119,9 +136,9 @@ func (s *Server) on(do func(*Payment, *http.Request) int) http.HandlerFunc {
 
 func capture(p *Payment, _ *http.Request) int {
 	if p.Status == "authorized" {
-		p.Status = "captured"
+		p.Status, p.CapturedAt = "captured", time.Now()
 		if p.Token == "test_capture_declined" {
-			p.Status, p.Reason = "failed", "declined"
+			p.Status, p.Reason, p.CapturedAt = "failed", "declined", time.Time{}
 		}
 	}
 	return http.StatusOK
@@ -155,8 +172,68 @@ func refund(p *Payment, r *http.Request) int {
 	if p.Refunds == nil {
 		p.Refunds = map[string]int64{}
 	}
-	p.Refunds[in.ID] = in.Amount
+	if p.RefundedAt == nil {
+		p.RefundedAt = map[string]time.Time{}
+	}
+	p.Refunds[in.ID], p.RefundedAt[in.ID] = in.Amount, time.Now()
 	return http.StatusOK
+}
+
+func (s *Server) payout(w http.ResponseWriter, r *http.Request) {
+	var p Payout
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&p); err != nil || p.ID == "" || p.Destination == "" || p.Amount < 1 {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if done, ok := s.Payouts[p.ID]; ok {
+		p = *done
+	} else {
+		if p.Amount < minPayout {
+			http.Error(w, "too small", http.StatusUnprocessableEntity)
+			return
+		}
+		p.PaidAt = time.Now()
+		s.Payouts[p.ID] = &p
+		s.save()
+	}
+	_ = json.NewEncoder(w).Encode(p)
+}
+
+type movement struct {
+	Kind   string    `json:"kind"`
+	ID     string    `json:"id"`
+	Amount int64     `json:"amount"`
+	At     time.Time `json:"at"`
+}
+
+// movements は、from 以上、to 未満に動いたお金を返す。
+func (s *Server) movements(w http.ResponseWriter, r *http.Request) {
+	from, err1 := time.Parse(time.RFC3339Nano, r.FormValue("from"))
+	to, err2 := time.Parse(time.RFC3339Nano, r.FormValue("to"))
+	if err1 != nil || err2 != nil {
+		http.Error(w, "invalid", http.StatusBadRequest)
+		return
+	}
+	res := []movement{}
+	add := func(kind, id string, amount int64, at time.Time) {
+		if !at.Before(from) && at.Before(to) {
+			res = append(res, movement{kind, id, amount, at})
+		}
+	}
+	s.mu.Lock()
+	for _, p := range s.Payments {
+		add("charge", p.ID, p.Amount, p.CapturedAt)
+		for id, n := range p.Refunds {
+			add("refund", id, n, p.RefundedAt[id])
+		}
+	}
+	for _, p := range s.Payouts {
+		add("payout", p.ID, p.Amount, p.PaidAt)
+	}
+	s.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"movements": res})
 }
 
 var challenge = template.Must(template.New("").Parse(`<!DOCTYPE html>
@@ -175,7 +252,7 @@ button+button{background:#f4f4f6;color:#18181b}
 
 func (s *Server) showChallenge(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	p, ok := s.payments[r.PathValue("id")]
+	p, ok := s.Payments[r.PathValue("id")]
 	var view Payment
 	if ok {
 		view = *p
@@ -195,7 +272,7 @@ func (s *Server) showChallenge(w http.ResponseWriter, r *http.Request) {
 func (s *Server) answerChallenge(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.payments[r.PathValue("id")]
+	p, ok := s.Payments[r.PathValue("id")]
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -210,12 +287,55 @@ func (s *Server) answerChallenge(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, p.ReturnURL, http.StatusSeeOther)
 }
 
+func (s *Server) load() error {
+	s.records = records{Payments: map[string]*Payment{}, Payouts: map[string]*Payout{}}
+	if s.StateFile == "" {
+		return nil
+	}
+	b, err := os.ReadFile(s.StateFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, &s.records); err != nil {
+		return err
+	}
+	if len(s.Payments) == 0 && len(s.Payouts) == 0 { // 送金ができる前の形
+		if err := json.Unmarshal(b, &s.Payments); err != nil {
+			return err
+		}
+		delete(s.Payments, "payments")
+		delete(s.Payments, "payouts")
+	}
+	// 時刻を持たない前の記録は、ファイルを保存した時刻とみなす。
+	st, err := os.Stat(s.StateFile)
+	if err != nil {
+		return err
+	}
+	for _, p := range s.Payments {
+		if p.Status == "captured" && p.CapturedAt.IsZero() {
+			p.CapturedAt = st.ModTime()
+		}
+		if p.RefundedAt == nil {
+			p.RefundedAt = map[string]time.Time{}
+		}
+		for id := range p.Refunds {
+			if p.RefundedAt[id].IsZero() {
+				p.RefundedAt[id] = st.ModTime()
+			}
+		}
+	}
+	return nil
+}
+
 // save は記録を保存する。mu を持って呼ぶ。
 func (s *Server) save() {
 	if s.StateFile == "" {
 		return
 	}
-	b, err := json.Marshal(s.payments)
+	b, err := json.Marshal(s.records)
 	if err == nil {
 		tmp := s.StateFile + ".tmp"
 		if err = os.WriteFile(tmp, b, 0o600); err == nil {
