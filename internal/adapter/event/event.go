@@ -17,11 +17,14 @@ import (
 // Subscribe は、店舗別注文の取消、返品の完了、送金の依頼を受ける処理を登録する。
 func Subscribe(s *event.Subscriber, store *postgres.Store) {
 	event.On(s, func(ctx context.Context, tx pgx.Tx, m event.Meta, e *orderv1.SellerOrderCanceled) error {
+		if e.GetRefundYen() == 0 { // すべてポイントやクーポンで支払われていた
+			return nil
+		}
 		cause := domain.RefundCause{ShopID: m.ShopID, SellerOrderID: e.GetSellerOrderId()}
 		return usecase.RequestRefund(ctx, store.WithTx(tx), e.GetPaymentId(), cause, e.GetRefundYen())
 	})
 	event.On(s, func(ctx context.Context, tx pgx.Tx, m event.Meta, e *orderv1.ReturnCompleted) error {
-		if e.GetRefundYen() == 0 { // 検品で受け入れなかった
+		if e.GetRefundYen() == 0 { // 検品で受け入れなかったか、ポイントだけを戻す
 			return nil
 		}
 		cause := domain.RefundCause{ShopID: m.ShopID, SellerOrderID: e.GetSellerOrderId(), ReturnID: e.GetReturnId()}
