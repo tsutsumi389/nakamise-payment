@@ -131,7 +131,7 @@ func toPayment(p *domain.Payment, refunds []domain.Refund) *paymentv1.Payment {
 	}
 	for _, r := range refunds {
 		res.Refunds = append(res.Refunds, &paymentv1.Refund{
-			Id: r.ID, ShopId: r.ShopID, SellerOrderId: r.SellerOrderID, AmountYen: r.Amount,
+			Id: r.ID, ShopId: r.ShopID, SellerOrderId: r.SellerOrderID, ReturnId: r.ReturnID, AmountYen: r.Amount,
 			Status: refundStatuses[r.Status], CreatedAt: timestamppb.New(r.CreatedAt),
 		})
 	}

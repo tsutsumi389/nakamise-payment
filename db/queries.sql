@@ -21,11 +21,11 @@ SELECT * FROM refunds WHERE payment_id = $1 ORDER BY id;
 SELECT coalesce(sum(amount_yen), 0)::bigint FROM refunds WHERE payment_id = $1 AND status <> 'failed';
 
 -- name: HasRefund :one
-SELECT EXISTS (SELECT FROM refunds WHERE seller_order_id = $1);
+SELECT EXISTS (SELECT FROM refunds WHERE seller_order_id = $1 AND return_id = $2);
 
 -- name: InsertRefund :exec
-INSERT INTO refunds (id, payment_id, shop_id, seller_order_id, amount_yen, status, next_attempt_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $7);
+INSERT INTO refunds (id, payment_id, shop_id, seller_order_id, return_id, amount_yen, status, next_attempt_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8);
 
 -- name: LockDueRefund :one
 SELECT * FROM refunds WHERE status = 'pending' AND next_attempt_at <= $1

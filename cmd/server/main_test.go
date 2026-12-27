@@ -21,6 +21,7 @@ import (
 	"github.com/tsutsumi389/nakamise-service-kit/event"
 	"github.com/tsutsumi389/nakamise-service-kit/postgres"
 	"github.com/tsutsumi389/nakamise-service-kit/testkit"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/tsutsumi389/nakamise-payment/db"
 	gateway "github.com/tsutsumi389/nakamise-payment/internal/adapter/testpay"
@@ -117,9 +118,14 @@ func (e *env) count(q string, args ...any) (n int) {
 // cancelOrder は order の代わりに、店舗別注文の取消を知らせる。
 func (e *env) cancelOrder(payment, sellerOrder string, yen int64) {
 	e.t.Helper()
+	e.publish(&orderv1.SellerOrderCanceled{PaymentId: payment, SellerOrderId: sellerOrder, RefundYen: yen})
+}
+
+func (e *env) publish(m proto.Message) {
+	e.t.Helper()
 	ctx := e.t.Context()
 	if err := postgres.InTx(ctx, e.app.DB, func(tx pgx.Tx) error {
-		return event.NewOutbox("order").Add(ctx, tx, "shop-a", time.Now(), &orderv1.SellerOrderCanceled{PaymentId: payment, SellerOrderId: sellerOrder, RefundYen: yen})
+		return event.NewOutbox("order").Add(ctx, tx, "shop-a", time.Now(), m)
 	}); err != nil {
 		e.t.Fatal(err)
 	}
@@ -257,6 +263,25 @@ func TestRefundOnCancel(t *testing.T) {
 	}
 	if n := e.count(`SELECT count(*) FROM kit.outbox WHERE subject LIKE '%PaymentRefunded'`); n != 2 {
 		t.Fatalf("返金の知らせが %d 件です", n)
+	}
+}
+
+// 1つの店舗別注文で何度も返品できる。同じ返品では1回だけ、払われた額を超えずに返金する。
+func TestRefundOnReturn(t *testing.T) {
+	e := start(t)
+	p := e.authorize("k", "test_ok", authorized)
+	e.capture(p.GetId())
+	complete := func(id string, yen int64) {
+		e.publish(&orderv1.ReturnCompleted{PaymentId: p.GetId(), SellerOrderId: "so-1", ReturnId: id, RefundYen: yen})
+	}
+	complete("r1", 300)
+	complete("r1", 300)
+	complete("r2", 200)
+	complete("r3", 0) // 検品で受け入れなかった
+	testkit.Eventually(t, "返金", func() bool { return e.get(p.GetId()).GetRefundedYen() == 500 })
+	testkit.Eventually(t, "すべての処理", func() bool { return e.count(`SELECT count(*) FROM kit.inbox`) == 4 })
+	if got := e.get(p.GetId()).GetRefunds(); len(got) != 2 || got[0].GetReturnId() == "" {
+		t.Fatalf("got %v", got)
 	}
 }
 

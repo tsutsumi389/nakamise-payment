@@ -72,11 +72,16 @@ func (q *Queries) GetPaymentByKey(ctx context.Context, idempotencyKey string) (P
 }
 
 const hasRefund = `-- name: HasRefund :one
-SELECT EXISTS (SELECT FROM refunds WHERE seller_order_id = $1)
+SELECT EXISTS (SELECT FROM refunds WHERE seller_order_id = $1 AND return_id = $2)
 `
 
-func (q *Queries) HasRefund(ctx context.Context, sellerOrderID string) (bool, error) {
-	row := q.db.QueryRow(ctx, hasRefund, sellerOrderID)
+type HasRefundParams struct {
+	SellerOrderID string
+	ReturnID      string
+}
+
+func (q *Queries) HasRefund(ctx context.Context, arg HasRefundParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasRefund, arg.SellerOrderID, arg.ReturnID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -112,8 +117,8 @@ func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) (i
 }
 
 const insertRefund = `-- name: InsertRefund :exec
-INSERT INTO refunds (id, payment_id, shop_id, seller_order_id, amount_yen, status, next_attempt_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+INSERT INTO refunds (id, payment_id, shop_id, seller_order_id, return_id, amount_yen, status, next_attempt_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
 `
 
 type InsertRefundParams struct {
@@ -121,6 +126,7 @@ type InsertRefundParams struct {
 	PaymentID     string
 	ShopID        string
 	SellerOrderID string
+	ReturnID      string
 	AmountYen     int64
 	Status        string
 	NextAttemptAt time.Time
@@ -132,6 +138,7 @@ func (q *Queries) InsertRefund(ctx context.Context, arg InsertRefundParams) erro
 		arg.PaymentID,
 		arg.ShopID,
 		arg.SellerOrderID,
+		arg.ReturnID,
 		arg.AmountYen,
 		arg.Status,
 		arg.NextAttemptAt,
@@ -140,7 +147,7 @@ func (q *Queries) InsertRefund(ctx context.Context, arg InsertRefundParams) erro
 }
 
 const listRefunds = `-- name: ListRefunds :many
-SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at FROM refunds WHERE payment_id = $1 ORDER BY id
+SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id FROM refunds WHERE payment_id = $1 ORDER BY id
 `
 
 func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, error) {
@@ -163,6 +170,7 @@ func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, 
 			&i.NextAttemptAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReturnID,
 		); err != nil {
 			return nil, err
 		}
@@ -175,7 +183,7 @@ func (q *Queries) ListRefunds(ctx context.Context, paymentID string) ([]Refund, 
 }
 
 const lockDueRefund = `-- name: LockDueRefund :one
-SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at FROM refunds WHERE status = 'pending' AND next_attempt_at <= $1
+SELECT id, payment_id, shop_id, seller_order_id, amount_yen, status, attempts, next_attempt_at, created_at, updated_at, return_id FROM refunds WHERE status = 'pending' AND next_attempt_at <= $1
 ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED
 `
 
@@ -193,6 +201,7 @@ func (q *Queries) LockDueRefund(ctx context.Context, nextAttemptAt time.Time) (R
 		&i.NextAttemptAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReturnID,
 	)
 	return i, err
 }

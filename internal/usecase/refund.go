@@ -12,14 +12,14 @@ import (
 
 const refundInterval = time.Second
 
-// RequestRefund は、取り消された店舗別注文の返金を受け付ける。同じ店舗別注文では1回だけ受け付ける。
+// RequestRefund は、取消か返品の返金を受け付ける。同じ取消や返品では1回だけ受け付ける。
 // 代行会社への依頼は Refund が行う。
-func RequestRefund(ctx context.Context, tx Tx, paymentID, shopID, sellerOrderID string, amount int64) error {
+func RequestRefund(ctx context.Context, tx Tx, paymentID string, cause domain.RefundCause, amount int64) error {
 	p, err := tx.LockPayment(ctx, paymentID)
 	if err != nil {
 		return err
 	}
-	done, err := tx.HasRefund(ctx, sellerOrderID)
+	done, err := tx.HasRefund(ctx, cause)
 	if err != nil || done {
 		return err
 	}
@@ -27,7 +27,7 @@ func RequestRefund(ctx context.Context, tx Tx, paymentID, shopID, sellerOrderID 
 	if err != nil {
 		return err
 	}
-	r, err := p.NewRefund(uuid.NewV7().String(), shopID, sellerOrderID, amount, requested, time.Now())
+	r, err := p.NewRefund(uuid.NewV7().String(), cause, amount, requested, time.Now())
 	if err != nil {
 		return err
 	}

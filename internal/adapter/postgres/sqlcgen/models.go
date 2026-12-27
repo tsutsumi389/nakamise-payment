@@ -32,4 +32,5 @@ type Refund struct {
 	NextAttemptAt time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	ReturnID      string
 }

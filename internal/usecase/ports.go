@@ -50,8 +50,8 @@ type Tx interface {
 
 	// RequestedRefunds は、断られたものを除く返金の合計を返す。
 	RequestedRefunds(ctx context.Context, paymentID string) (int64, error)
-	// HasRefund は、その店舗別注文の返金をすでに受け付けたかを返す。
-	HasRefund(ctx context.Context, sellerOrderID string) (bool, error)
+	// HasRefund は、その取消か返品の返金をすでに受け付けたかを返す。
+	HasRefund(ctx context.Context, cause domain.RefundCause) (bool, error)
 	InsertRefund(ctx context.Context, r *domain.Refund) error
 	// FinishRefund は返金の結果を保存し、イベントを送信予定に加える。すでに終わっていれば false を返す。
 	FinishRefund(ctx context.Context, r *domain.Refund, p *domain.Payment) (bool, error)

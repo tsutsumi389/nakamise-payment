@@ -42,14 +42,14 @@ func TestMissingWaitsBeforeFailing(t *testing.T) {
 func TestRefundLimit(t *testing.T) {
 	now := time.Now()
 	p := &Payment{Status: StatusCaptured, Amount: 1000}
-	if _, err := p.NewRefund("r", "s", "o", 400, 600, now); err != nil {
+	if _, err := p.NewRefund("r", RefundCause{ShopID: "s", SellerOrderID: "o"}, 400, 600, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.NewRefund("r", "s", "o", 401, 600, now); !errors.Is(err, ErrOverRefund) {
+	if _, err := p.NewRefund("r", RefundCause{ShopID: "s", SellerOrderID: "o"}, 401, 600, now); !errors.Is(err, ErrOverRefund) {
 		t.Fatal(err)
 	}
 	p.Status = StatusAuthorized
-	if _, err := p.NewRefund("r", "s", "o", 1, 0, now); !errors.Is(err, ErrNotRefundable) {
+	if _, err := p.NewRefund("r", RefundCause{ShopID: "s", SellerOrderID: "o"}, 1, 0, now); !errors.Is(err, ErrNotRefundable) {
 		t.Fatal(err)
 	}
 }

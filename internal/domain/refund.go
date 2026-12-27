@@ -26,19 +26,25 @@ const (
 	maxRetry   = time.Hour
 )
 
-// Refund は、店舗別注文1つ分の返金。
-type Refund struct {
-	ID            string
-	PaymentID     string
+// RefundCause は、返金のもとになった取消か返品。同じものでは1回だけ返金する。
+type RefundCause struct {
 	ShopID        string
 	SellerOrderID string
-	Amount        int64
-	Status        RefundStatus
-	CreatedAt     time.Time
+	ReturnID      string // 取消では空
+}
+
+// Refund は、1回の取消か返品による返金。
+type Refund struct {
+	ID        string
+	PaymentID string
+	RefundCause
+	Amount    int64
+	Status    RefundStatus
+	CreatedAt time.Time
 }
 
 // NewRefund は返金を作る。requested は、断られたものを除く、これまでの返金の合計。
-func (p *Payment) NewRefund(id, shopID, sellerOrderID string, amount, requested int64, now time.Time) (*Refund, error) {
+func (p *Payment) NewRefund(id string, cause RefundCause, amount, requested int64, now time.Time) (*Refund, error) {
 	switch {
 	case p.Status != StatusCaptured:
 		return nil, ErrNotRefundable
@@ -47,7 +53,7 @@ func (p *Payment) NewRefund(id, shopID, sellerOrderID string, amount, requested 
 	case amount > p.Amount-requested:
 		return nil, ErrOverRefund
 	}
-	return &Refund{ID: id, PaymentID: p.ID, ShopID: shopID, SellerOrderID: sellerOrderID, Amount: amount, Status: RefundPending, CreatedAt: now}, nil
+	return &Refund{ID: id, PaymentID: p.ID, RefundCause: cause, Amount: amount, Status: RefundPending, CreatedAt: now}, nil
 }
 
 // RetryAfter は、attempts 回目の依頼の結果が分からなかったときに、次に試すまでの間隔を返す。

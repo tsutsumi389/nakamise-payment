@@ -100,13 +100,13 @@ func (t *txStore) RequestedRefunds(ctx context.Context, paymentID string) (int64
 	return t.q.SumRefunds(ctx, paymentID)
 }
 
-func (t *txStore) HasRefund(ctx context.Context, sellerOrderID string) (bool, error) {
-	return t.q.HasRefund(ctx, sellerOrderID)
+func (t *txStore) HasRefund(ctx context.Context, c domain.RefundCause) (bool, error) {
+	return t.q.HasRefund(ctx, sqlcgen.HasRefundParams{SellerOrderID: c.SellerOrderID, ReturnID: c.ReturnID})
 }
 
 func (t *txStore) InsertRefund(ctx context.Context, r *domain.Refund) error {
 	return t.q.InsertRefund(ctx, sqlcgen.InsertRefundParams{
-		ID: r.ID, PaymentID: r.PaymentID, ShopID: r.ShopID, SellerOrderID: r.SellerOrderID, AmountYen: r.Amount,
+		ID: r.ID, PaymentID: r.PaymentID, ShopID: r.ShopID, SellerOrderID: r.SellerOrderID, ReturnID: r.ReturnID, AmountYen: r.Amount,
 		Status: string(r.Status), NextAttemptAt: r.CreatedAt,
 	})
 }
@@ -116,7 +116,9 @@ func (t *txStore) FinishRefund(ctx context.Context, r *domain.Refund, p *domain.
 	if err != nil || n == 0 {
 		return false, err
 	}
-	var e proto.Message = &paymentv1.PaymentRefunded{PaymentId: p.ID, OrderId: p.OrderID, SellerOrderId: r.SellerOrderID, RefundId: r.ID, AmountYen: r.Amount}
+	var e proto.Message = &paymentv1.PaymentRefunded{
+		PaymentId: p.ID, OrderId: p.OrderID, SellerOrderId: r.SellerOrderID, ReturnId: r.ReturnID, RefundId: r.ID, AmountYen: r.Amount,
+	}
 	if r.Status == domain.RefundFailed {
 		e = &paymentv1.RefundFailed{PaymentId: p.ID, OrderId: p.OrderID, SellerOrderId: r.SellerOrderID, RefundId: r.ID, AmountYen: r.Amount}
 	}
@@ -138,7 +140,8 @@ func payment(r sqlcgen.Payment, err error) (*domain.Payment, error) {
 
 func toRefund(r sqlcgen.Refund) *domain.Refund {
 	return &domain.Refund{
-		ID: r.ID, PaymentID: r.PaymentID, ShopID: r.ShopID, SellerOrderID: r.SellerOrderID, Amount: r.AmountYen,
-		Status: domain.RefundStatus(r.Status), CreatedAt: r.CreatedAt,
+		ID: r.ID, PaymentID: r.PaymentID, Amount: r.AmountYen,
+		RefundCause: domain.RefundCause{ShopID: r.ShopID, SellerOrderID: r.SellerOrderID, ReturnID: r.ReturnID},
+		Status:      domain.RefundStatus(r.Status), CreatedAt: r.CreatedAt,
 	}
 }
