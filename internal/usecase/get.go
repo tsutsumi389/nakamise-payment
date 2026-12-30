@@ -12,8 +12,8 @@ import (
 type Get struct{ Store Store }
 
 func (u Get) Do(ctx context.Context, id string) (*domain.Payment, []domain.Refund, error) {
-	if authn.RequireKind(ctx, authn.KindStaff) != nil {
-		if err := authn.RequireService(ctx, "order"); err != nil {
+	if authn.RequireService(ctx, "order") != nil {
+		if err := authn.RequireStaffRole(ctx, "accountant", "support", "admin"); err != nil {
 			return nil, nil, err
 		}
 	}
