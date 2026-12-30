@@ -333,6 +333,9 @@ func TestOnlyServicesCanMoveMoney(t *testing.T) {
 	}
 	_, err := e.as(authn.KindMember).GetPayment(t.Context(), connect.NewRequest(&paymentv1.GetPaymentRequest{PaymentId: p.GetId()}))
 	wantCode(t, "会員の閲覧", err, connect.CodePermissionDenied)
+	reviewer := paymentv1connect.NewPaymentServiceClient(http.DefaultClient, e.url, testkit.As(authn.Principal{Subject: "x", Kind: authn.KindStaff, Roles: []string{"product_reviewer"}}))
+	_, err = reviewer.GetPayment(t.Context(), connect.NewRequest(&paymentv1.GetPaymentRequest{PaymentId: p.GetId()}))
+	wantCode(t, "担当でない運営の閲覧", err, connect.CodePermissionDenied)
 }
 
 // 同じ依頼では1回だけ送金し、断られたら知らせる。結果が分からない間は失敗にしない。
