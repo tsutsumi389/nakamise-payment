@@ -25,7 +25,7 @@ type Movements struct {
 }
 
 func (u Movements) Do(ctx context.Context, from, to time.Time) ([]domain.Match, error) {
-	if err := authn.RequireKind(ctx, authn.KindService); err != nil {
+	if err := authn.RequireService(ctx, "accounting"); err != nil {
 		return nil, err
 	}
 	if !from.Before(to) || to.Sub(from) > maxMovementPeriod {

@@ -50,7 +50,7 @@ func (u Operate) Cancel(ctx context.Context, id string) (*domain.Payment, error)
 }
 
 func (u Operate) get(ctx context.Context, id string) (*domain.Payment, error) {
-	if err := authn.RequireKind(ctx, authn.KindService); err != nil {
+	if err := authn.RequireService(ctx, "order"); err != nil {
 		return nil, err
 	}
 	return u.Store.GetPayment(ctx, id)

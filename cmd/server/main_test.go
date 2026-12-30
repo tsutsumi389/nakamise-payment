@@ -58,8 +58,12 @@ func start(t *testing.T) *env {
 	e.psp.Start()
 	t.Cleanup(e.psp.Close)
 	e.app, e.url = testkit.Serve(t, db.Migrations(), func(a *app.App) error { return setup(a, gateway.NewGateway(e.psp.URL, 300*time.Millisecond)) })
-	e.PaymentServiceClient = e.as(authn.KindService)
+	e.PaymentServiceClient = e.service("order")
 	return e
+}
+
+func (e *env) service(name string) paymentv1connect.PaymentServiceClient {
+	return paymentv1connect.NewPaymentServiceClient(http.DefaultClient, e.url, testkit.As(authn.Principal{Subject: name, Kind: authn.KindService}))
 }
 
 func (e *env) as(k authn.Kind) paymentv1connect.PaymentServiceClient {
@@ -364,9 +368,9 @@ func TestMovements(t *testing.T) {
 	testkit.Eventually(t, "返金と送金", func() bool { return e.count(`SELECT count(*) FROM movements`) == 3 })
 	e.authorize("held", "test_ok", authorized) // 確定していない決済は動きに入らない
 
-	list := func(k authn.Kind, from, to time.Duration) (map[paymentv1.MovementKind]*paymentv1.Movement, error) {
+	list := func(c paymentv1connect.PaymentServiceClient, from, to time.Duration) (map[paymentv1.MovementKind]*paymentv1.Movement, error) {
 		now := time.Now()
-		r, err := e.as(k).ListMovements(t.Context(), connect.NewRequest(&paymentv1.ListMovementsRequest{From: timestamppb.New(now.Add(from)), To: timestamppb.New(now.Add(to))}))
+		r, err := c.ListMovements(t.Context(), connect.NewRequest(&paymentv1.ListMovementsRequest{From: timestamppb.New(now.Add(from)), To: timestamppb.New(now.Add(to))}))
 		if err != nil {
 			return nil, err
 		}
@@ -376,8 +380,9 @@ func TestMovements(t *testing.T) {
 		}
 		return res, nil
 	}
+	accounting := e.service("accounting")
 	const charge, refund, payout = paymentv1.MovementKind_MOVEMENT_KIND_CHARGE, paymentv1.MovementKind_MOVEMENT_KIND_REFUND, paymentv1.MovementKind_MOVEMENT_KIND_PAYOUT
-	got, err := list(authn.KindService, -time.Hour, time.Minute)
+	got, err := list(accounting, -time.Hour, time.Minute)
 	if err != nil || len(got) != 3 {
 		t.Fatalf("got %v %v", got, err)
 	}
@@ -386,7 +391,7 @@ func TestMovements(t *testing.T) {
 			t.Errorf("got %v", m)
 		}
 	}
-	if got, err := list(authn.KindService, -3*time.Hour, -2*time.Hour); err != nil || len(got) != 0 {
+	if got, err := list(accounting, -3*time.Hour, -2*time.Hour); err != nil || len(got) != 0 {
 		t.Fatalf("期間の外の動きが入っています: %v %v", got, err)
 	}
 
@@ -396,13 +401,19 @@ func TestMovements(t *testing.T) {
 	if _, err := e.app.DB.Exec(t.Context(), `UPDATE payouts SET status = 'pending', next_attempt_at = now() + interval '1 hour'`); err != nil {
 		t.Fatal(err)
 	}
-	got, err = list(authn.KindService, -time.Hour, time.Minute)
+	got, err = list(accounting, -time.Hour, time.Minute)
 	if err != nil || got[refund].GetRecordedYen() != 401 || got[refund].GetProviderYen() != 400 || got[payout].GetRecordedYen() != 0 || got[payout].GetProviderYen() != 500 {
 		t.Fatalf("got %v %v", got, err)
 	}
 
-	_, err = list(authn.KindService, time.Hour, 0)
+	_, err = list(accounting, time.Hour, 0)
 	wantCode(t, "逆の期間", err, connect.CodeInvalidArgument)
-	_, err = list(authn.KindStaff, -time.Hour, 0)
+	_, err = list(e.as(authn.KindStaff), -time.Hour, 0)
 	wantCode(t, "運営の閲覧", err, connect.CodePermissionDenied)
+	_, err = list(e.service("order"), -time.Hour, 0)
+	wantCode(t, "注文のサービスの閲覧", err, connect.CodePermissionDenied)
+	_, err = accounting.AuthorizePayment(t.Context(), request("k2", "test_ok", 1000))
+	wantCode(t, "会計のサービスの与信", err, connect.CodePermissionDenied)
+	_, err = accounting.GetPayment(t.Context(), connect.NewRequest(&paymentv1.GetPaymentRequest{PaymentId: p.GetId()}))
+	wantCode(t, "会計のサービスの閲覧", err, connect.CodePermissionDenied)
 }

@@ -33,7 +33,7 @@ type AuthorizeInput struct {
 
 // Do は、依頼の前に決済を保存する。途中で止まっても、保存した決済から結果を照会できる。
 func (u Authorize) Do(ctx context.Context, in AuthorizeInput) (*domain.Payment, error) {
-	if err := authn.RequireKind(ctx, authn.KindService); err != nil {
+	if err := authn.RequireService(ctx, "order"); err != nil {
 		return nil, err
 	}
 	if n := utf8.RuneCountInString(in.Key); n < 1 || n > 100 {
